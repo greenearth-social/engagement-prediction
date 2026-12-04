@@ -389,7 +389,7 @@ def test_query_sampling_defaults():
     assert merged.post_liker_history_partition_count == 16
     assert merged.author_statistics_partition_count == 16
     assert merged.embedding_source_batch_size == 64
-    assert merged.dataset_hydration_worker_count == 8
+    assert merged.dataset_hydration_worker_count == 4
     assert merged.min_author_training_feature_count == 50
     assert merged.prepare_post_liker_features is False
     assert merged.min_post_liker_user_training_event_count == 10
