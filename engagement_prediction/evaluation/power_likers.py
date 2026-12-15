@@ -18,6 +18,10 @@ and trait, in probability units:
 Like volume. Each user's raw like count over the Stage 1 like snapshot.
 "High volume" users are the smallest set of eligible users who give half of
 the eligible users' likes (the paper's power-likers).
+
+Memory. The holdout scan keeps only a reference (split, query row, length) to
+each user's longest history; the synthetic-feed step hydrates the eligible
+users' histories from the Stage 7 loader index one scoring batch at a time.
 """
 
 from __future__ import annotations
@@ -27,7 +31,9 @@ from datetime import datetime
 import json
 import logging
 import math
-from typing import Any, Iterable, Sequence
+import resource
+import sys
+from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -70,13 +76,22 @@ class PowerLikerSettings:
     dataloader_prefetch_factor: int
 
 
+@dataclass(frozen=True)
+class HistoryRef:
+    """Where a user's longest holdout history lives in the Stage 7 loader index."""
+
+    split: str
+    row: int
+    length: int
+
+
 @dataclass
 class HoldoutScan:
     """Per-query metrics, liked post URIs, and the longest history per user."""
 
     ranking_rows: list[dict[str, Any]] = field(default_factory=list)
     liked: dict[str, set[str]] = field(default_factory=dict)
-    histories: dict[str, dict[str, torch.Tensor]] = field(default_factory=dict)
+    histories: dict[str, HistoryRef] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,6 +99,58 @@ class PowerLikerResult:
     summary: dict[str, Any]
     ranking_rows: pl.DataFrame
     headline_per_user: pl.DataFrame
+
+
+def _open_split(
+    dataset: Stage7Artifact,
+    split: str,
+    *,
+    max_history_len: int,
+    settings: PowerLikerSettings,
+    logger: logging.Logger | None,
+) -> HydratedBucketedEngagementDataset:
+    return HydratedBucketedEngagementDataset(
+        dataset.bundle_path,
+        split=split,
+        max_history_len=max_history_len,
+        additional_batch_negatives=None,
+        use_post_liker_feature=False,
+        max_post_liker_replay_events_per_post=None,
+        seed=settings.random_seed,
+        logger=logger,
+    )
+
+
+def hydrate_histories(
+    split_datasets: Mapping[str, HydratedBucketedEngagementDataset],
+    refs: Sequence[HistoryRef],
+) -> dict[str, torch.Tensor]:
+    """History tensors for ``refs``, in order, read from the loader index."""
+
+    order: list[int] = []
+    parts: list[dict[str, torch.Tensor]] = []
+    for split, split_dataset in split_datasets.items():
+        positions = [index for index, ref in enumerate(refs) if ref.split == split]
+        if not positions:
+            continue
+        rows = np.asarray([refs[index].row for index in positions], dtype=np.int64)
+        tensors, _, _ = split_dataset._history_tensors(rows, include_bst_features=True)
+        parts.append(tensors)
+        order.extend(positions)
+    if len(order) != len(refs):
+        raise KeyError("History reference to a split that is not open")
+    inverse = torch.empty(len(order), dtype=torch.long)
+    inverse[torch.as_tensor(order, dtype=torch.long)] = torch.arange(len(order))
+    batch = {key: torch.cat([part[key] for part in parts])[inverse] for key in HISTORY_KEYS}
+    lengths = batch["history_mask"].sum(dim=1).tolist()
+    if lengths != [ref.length for ref in refs]:
+        raise RuntimeError("Hydrated history lengths do not match the holdout scan")
+    return batch
+
+
+def _peak_rss_gib() -> float:
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / 2**30 if sys.platform == "darwin" else peak / 2**20
 
 
 def scan_holdout(
@@ -94,21 +161,18 @@ def scan_holdout(
     settings: PowerLikerSettings,
     logger: logging.Logger,
 ) -> HoldoutScan:
-    """Score every holdout query against all of its hour's stored candidates."""
+    """Score every holdout query against all of its hour's stored candidates.
+
+    Histories are not kept: each user gets a reference to the query row with
+    their longest history (the first such row, in loader order).
+    """
 
     scan = HoldoutScan()
     scorer.prepare_for_eval(settings.device)
     with torch.inference_mode():
         for split in HOLDOUT_SPLITS:
-            split_dataset = HydratedBucketedEngagementDataset(
-                dataset.bundle_path,
-                split=split,
-                max_history_len=max_history_len,
-                additional_batch_negatives=None,
-                use_post_liker_feature=False,
-                max_post_liker_replay_events_per_post=None,
-                seed=settings.random_seed,
-                logger=logger,
+            split_dataset = _open_split(
+                dataset, split, max_history_len=max_history_len, settings=settings, logger=logger,
             )
             try:
                 loader = create_hydrated_data_loader(
@@ -124,20 +188,24 @@ def scan_holdout(
                     resample_candidates_each_epoch=False,
                 )
                 loader.batch_sampler.set_evaluation_mode(True)
-                for batch in loader:
+                # In evaluation mode the sampler's order is fixed, so a second
+                # pass over it yields the query rows of each loaded batch.
+                for batch, items in zip(loader, iter(loader.batch_sampler), strict=True):
                     scores = scorer.score_batch(batch, settings.device).scores
                     labels = batch["label_matrix"].to(dtype=torch.float32)
                     rows = ranking_rows_for_batch(batch, scores, labels, [settings.metrics_top_k])
                     candidates = [str(uri) for uri in batch["candidate_post_id"]]
-                    lengths = batch["history_mask"].sum(dim=1)
+                    lengths = batch["history_mask"].sum(dim=1).tolist()
+                    if len(items) != len(rows):
+                        raise RuntimeError("Loader batch and sampler rows are out of step")
                     for index, row in enumerate(rows):
                         did = row["did"]
                         row["split"] = split
                         positives = torch.nonzero(labels[index] > 0).flatten().tolist()
                         scan.liked.setdefault(did, set()).update(candidates[j] for j in positives)
                         best = scan.histories.get(did)
-                        if best is None or int(lengths[index]) > int(best["history_mask"].sum()):
-                            scan.histories[did] = {key: batch[key][index].clone() for key in HISTORY_KEYS}
+                        if best is None or lengths[index] > best.length:
+                            scan.histories[did] = HistoryRef(split, int(items[index][0]), int(lengths[index]))
                     scan.ranking_rows.extend(rows)
             finally:
                 split_dataset.close()
@@ -234,43 +302,41 @@ def synthetic_feeds(
     dataset: Stage7Artifact,
     *,
     pool: pl.DataFrame,
-    histories: dict[str, dict[str, torch.Tensor]],
+    histories: Mapping[str, HistoryRef],
     users: Sequence[str],
     max_history_len: int,
     settings: PowerLikerSettings,
 ) -> dict[str, np.ndarray]:
-    """Top-k pool row indices per user."""
+    """Top-k pool row indices per user, hydrating histories one batch at a time."""
 
-    split_dataset = HydratedBucketedEngagementDataset(
-        dataset.bundle_path,
-        split=HOLDOUT_SPLITS[0],
-        max_history_len=max_history_len,
-        use_post_liker_feature=False,
-        max_post_liker_replay_events_per_post=None,
-        seed=settings.random_seed,
-        logger=None,
-    )
+    split_datasets = {
+        split: _open_split(dataset, split, max_history_len=max_history_len, settings=settings, logger=None)
+        for split in HOLDOUT_SPLITS
+    }
     try:
         emb_idx = pool["emb_idx"].to_numpy().astype(np.int64)
         candidates = {
-            "candidate_post_embeddings": torch.from_numpy(np.asarray(split_dataset.embeddings[emb_idx], dtype=np.float32)),
+            "candidate_post_embeddings": torch.from_numpy(
+                np.asarray(split_datasets[HOLDOUT_SPLITS[0]].embeddings[emb_idx], dtype=np.float32)
+            ),
             "candidate_post_author_idx": torch.from_numpy(pool["author_idx"].to_numpy().astype(np.int64)),
             "candidate_prior_cumulative_likes": torch.from_numpy(pool["prior_like_count"].to_numpy().astype(np.float32)),
         }
+        k = min(settings.top_k, pool.height)
+        feeds: dict[str, np.ndarray] = {}
+        scorer.prepare_for_eval(settings.device)
+        with torch.inference_mode():
+            for start in range(0, len(users), settings.batch_size):
+                chunk = users[start:start + settings.batch_size]
+                batch: dict[str, Any] = hydrate_histories(split_datasets, [histories[u] for u in chunk])
+                batch.update(candidates)
+                scores = scorer.score_batch(batch, settings.device).scores.float()
+                top = torch.topk(scores, k, dim=1).indices.cpu().numpy()
+                for index, did in enumerate(chunk):
+                    feeds[did] = top[index]
     finally:
-        split_dataset.close()
-    k = min(settings.top_k, pool.height)
-    feeds: dict[str, np.ndarray] = {}
-    scorer.prepare_for_eval(settings.device)
-    with torch.inference_mode():
-        for start in range(0, len(users), settings.batch_size):
-            chunk = users[start:start + settings.batch_size]
-            batch: dict[str, Any] = {key: torch.stack([histories[u][key] for u in chunk]) for key in HISTORY_KEYS}
-            batch.update(candidates)
-            scores = scorer.score_batch(batch, settings.device).scores.float()
-            top = torch.topk(scores, k, dim=1).indices.cpu().numpy()
-            for index, did in enumerate(chunk):
-                feeds[did] = top[index]
+        for split_dataset in split_datasets.values():
+            split_dataset.close()
     return feeds
 
 
@@ -336,6 +402,7 @@ def run_power_liker_evaluation(
     logger.info("Scoring holdout queries")
     scan = scan_holdout(scorer, dataset, max_history_len=max_history_len, settings=settings, logger=logger)
 
+    logger.info("Holdout scan done: %d users, peak RSS %.2f GiB", len(scan.histories), _peak_rss_gib())
     logger.info("Sampling the random pool")
     candidates = pool_candidates(dataset, settings.random_seed)
     available = candidates.filter(
@@ -356,6 +423,7 @@ def run_power_liker_evaluation(
         max_history_len=max_history_len, settings=settings,
     )
 
+    logger.info("Synthetic feeds done, peak RSS %.2f GiB", _peak_rss_gib())
     volume = like_counts(like_paths, *like_window)
     high = givers_of_half(eligible, volume)
 

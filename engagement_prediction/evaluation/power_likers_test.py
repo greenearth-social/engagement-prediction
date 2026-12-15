@@ -10,13 +10,18 @@ import polars as pl
 import pytest
 import torch
 
+from engagement_prediction.data.datasets import create_hydrated_data_loader
 from engagement_prediction.data.datasets_test import _bundle
 from engagement_prediction.data.training_index import build_loader_index
 from engagement_prediction.evaluation.artifacts import Stage7Artifact
 from engagement_prediction.evaluation.power_likers import (
+    HISTORY_KEYS,
+    HOLDOUT_SPLITS,
     PowerLikerSettings,
+    _open_split,
     decompose,
     givers_of_half,
+    hydrate_histories,
     load_traits,
     pool_candidates,
     run_power_liker_evaluation,
@@ -150,8 +155,8 @@ def test_scan_holdout_and_feeds_use_longest_history_and_all_candidates(tmp_path)
         ("u1", "holdout_seen_users"), ("u2", "holdout_unseen_users"),
     ]
     assert scan.liked == {"u1": {"p1", "p2"}, "u2": {"p2"}}
-    assert int(scan.histories["u1"]["history_mask"].sum()) == 3
-    assert int(scan.histories["u2"]["history_mask"].sum()) == 0
+    assert (scan.histories["u1"].split, scan.histories["u1"].length) == ("holdout_seen_users", 3)
+    assert (scan.histories["u2"].split, scan.histories["u2"].length) == ("holdout_unseen_users", 0)
 
     pool = pool_candidates(dataset, random_seed=7)
     feeds = synthetic_feeds(
@@ -195,3 +200,81 @@ def test_run_reports_pool_cohort_and_volume_split(tmp_path):
     assert dict(zip(*result.ranking_rows.select("did", "user_likes_in_window"))) == {"u1": 3, "u2": 1}
     assert summary["ranking"]["eligible_users"]["n_queries"] == 2
     json.dumps(summary)
+
+
+class _HistoryDotScorer:
+    """Scores candidates by their dot product with the user's summed history."""
+
+    def prepare_for_eval(self, device):
+        pass
+
+    def score_batch(self, batch, device):
+        mask = batch["history_mask"].unsqueeze(-1).to(torch.float32)
+        profile = (batch["history_embeddings"] * mask).sum(dim=1) + 1e-3
+        return MatrixBatchScores(profile @ batch["candidate_post_embeddings"].T)
+
+
+def _in_memory_histories(dataset: Stage7Artifact, max_history_len: int) -> dict[str, dict[str, torch.Tensor]]:
+    """The pre-streaming approach: clone every user's longest history while scanning."""
+
+    histories: dict[str, dict[str, torch.Tensor]] = {}
+    for split in HOLDOUT_SPLITS:
+        split_dataset = _open_split(dataset, split, max_history_len=max_history_len, settings=SETTINGS, logger=None)
+        loader = create_hydrated_data_loader(
+            split_dataset, batch_size=SETTINGS.batch_size, shuffle=False, drop_last=False,
+            num_workers=0, pin_memory=False, persistent_workers=False, prefetch_factor=1,
+            seed=SETTINGS.random_seed, resample_candidates_each_epoch=False,
+        )
+        loader.batch_sampler.set_evaluation_mode(True)
+        for batch in loader:
+            lengths = batch["history_mask"].sum(dim=1)
+            for index, did in enumerate(map(str, batch["user_id"])):
+                best = histories.get(did)
+                if best is None or int(lengths[index]) > int(best["history_mask"].sum()):
+                    histories[did] = {key: batch[key][index].clone() for key in HISTORY_KEYS}
+        split_dataset.close()
+    return histories
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_streamed_histories_and_feeds_equal_in_memory_ones(tmp_path, batch_size):
+    dataset = _holdout_artifact(tmp_path)
+    settings = PowerLikerSettings(**{**SETTINGS.__dict__, "batch_size": batch_size})
+    scan = scan_holdout(
+        _HistoryDotScorer(), dataset, max_history_len=3, settings=settings,
+        logger=logging.getLogger(__name__),
+    )
+    in_memory = _in_memory_histories(dataset, max_history_len=3)
+    users = sorted(in_memory)
+    assert users == sorted(scan.histories)
+
+    split_datasets = {
+        split: _open_split(dataset, split, max_history_len=3, settings=settings, logger=None)
+        for split in HOLDOUT_SPLITS
+    }
+    try:
+        streamed = hydrate_histories(split_datasets, [scan.histories[u] for u in users])
+    finally:
+        for split_dataset in split_datasets.values():
+            split_dataset.close()
+    for key in HISTORY_KEYS:
+        assert torch.equal(streamed[key], torch.stack([in_memory[u][key] for u in users]))
+
+    pool = pool_candidates(dataset, random_seed=7)
+    feeds = synthetic_feeds(
+        _HistoryDotScorer(), dataset, pool=pool, histories=scan.histories,
+        users=users, max_history_len=3, settings=settings,
+    )
+    split_dataset = _open_split(dataset, HOLDOUT_SPLITS[0], max_history_len=3, settings=settings, logger=None)
+    candidates = {
+        "candidate_post_embeddings": torch.from_numpy(
+            np.asarray(split_dataset.embeddings[pool["emb_idx"].to_numpy()], dtype=np.float32)
+        ),
+    }
+    split_dataset.close()
+    batch = {key: torch.stack([in_memory[u][key] for u in users]) for key in HISTORY_KEYS}
+    scores = _HistoryDotScorer().score_batch({**batch, **candidates}, "cpu").scores.float()
+    expected = torch.topk(scores, min(settings.top_k, pool.height), dim=1).values
+    for index, user in enumerate(users):
+        # Compare served scores, not indices: topk may break exact ties differently by batch shape.
+        assert torch.equal(scores[index, torch.as_tensor(feeds[user])], expected[index])
