@@ -145,7 +145,7 @@ DEFAULTS: Dict[str, Any] = {
     "early_stopping_min_delta": 0.0025,
     "run_tag": None,  # Optional tag appended to training output directory name
     "no_plots": False,
-    "disable_progress": False,  # Disable progress bars during training
+    "disable_progress": True,  # Disable progress bars during training
     "metrics_top_ks": [30],
     "history_length_bucket_boundaries": [0, 1, 2, 4, 8, 16, 32],
     # Stage 8 - DataLoader settings
