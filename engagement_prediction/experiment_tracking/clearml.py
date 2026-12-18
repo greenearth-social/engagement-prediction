@@ -38,6 +38,7 @@ class ClearMLExperimentTracker:
             reuse_last_task_id=False,
             auto_connect_frameworks={'pytorch': ['*.pt']}, # True for anything not specified (e.g. matplotlib). Only log .pt (TorchScript) files for PyTorch.
             output_uri=output_uri,
+            auto_resource_monitoring=False,
         )
         self._logger = self._task.get_logger()
         self.id = self._task.id
