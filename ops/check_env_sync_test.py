@@ -147,6 +147,30 @@ def locks():
     return main, cpu
 
 
+@pytest.mark.parametrize("drift", ["index", "version", "build"])
+def test_torch_only_environments_preserve_wheel_checks(environments, locks, drift):
+    for env, lock in zip(environments, locks):
+        for name in ("torchvision", "torchaudio"):
+            del env["packages"][name]
+            del lock["default"][name]
+
+    assert check_env_sync.check_env_sync(*environments) == []
+    assert check_env_sync.check_lock_sync(*locks) == []
+
+    if drift == "index":
+        environments[1]["packages"]["torch"]["index"] = "pypi"
+        errors = check_env_sync.check_env_sync(*environments)
+        assert any("torch must use the pytorch index" in error for error in errors)
+    elif drift == "version":
+        locks[1]["default"]["torch"]["version"] = "==2.7.0+cpu"
+        errors = check_env_sync.check_lock_sync(*locks)
+        assert any("torch version mismatch" in error for error in errors)
+    else:
+        locks[1]["default"]["torch"]["version"] = "==2.6.0+cu124"
+        errors = check_env_sync.check_lock_sync(*locks)
+        assert any("torch has an unexpected wheel variant" in error for error in errors)
+
+
 def test_accepts_expected_locked_builds_and_gpu_packages_without_mutation(locks):
     before = deepcopy(locks)
 
