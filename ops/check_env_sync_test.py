@@ -206,7 +206,8 @@ def test_rejects_matching_wrong_locked_torch_builds(locks):
 
 
 @pytest.mark.parametrize("drift", ["manifest", "lock"])
-def test_main_reads_manifests_and_locks_and_fails_for_drift(tmp_path, monkeypatch, capsys, locks, drift):
+@pytest.mark.parametrize("shared_spec", [">=2.4.3,<3", "*"])
+def test_main_reads_manifests_and_locks_and_fails_for_drift(tmp_path, monkeypatch, capsys, locks, drift, shared_spec):
     paths = [tmp_path / "Pipfile", tmp_path / "Pipfile.cpu"]
     for path, variant in zip(paths, ("cu124", "cpu")):
         path.write_text(
@@ -214,7 +215,9 @@ def test_main_reads_manifests_and_locks_and_fails_for_drift(tmp_path, monkeypatc
             f'url = "https://download.pytorch.org/whl/{variant}"\n'
             '[requires]\npython_full_version = "3.13.11"\n'
             '[packages]\n'
+            f'numpy = "{shared_spec}"\n'
             + ('nvidia-nvjitlink-cu12 = "==12.4.127"\n' if variant == "cu124" else "")
+            + '[dev-packages]\npytest = "*"\n'
         )
     monkeypatch.setattr(check_env_sync, "ENV_MAIN", paths[0])
     monkeypatch.setattr(check_env_sync, "ENV_CPU", paths[1])

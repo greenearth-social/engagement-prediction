@@ -16,7 +16,7 @@ Native BST and two-tower training are active through Stage 8. MLP training has b
 
 ## Setup
 
-Install Python 3.13.11, then install Pipenv 2026.5.2 and create the pinned environment from this directory:
+Install Python 3.13.11, then install Pipenv 2026.5.2 and create the locked environment from this directory:
 
 ```bash
 python3.13 -m pip install --user pipenv==2026.5.2
@@ -34,9 +34,11 @@ To upgrade an existing Python 3.11 Pipenv environment, stop any worker using it,
 
 Switching `PIPENV_PIPFILE` alone does not isolate or replace an existing `.venv`; recreate the environment when switching between CPU and GPU variants.
 
-The Python 3.13 upgrade requires newer torchvision and torchaudio wheels, so the three PyTorch packages are upgraded together. Other Python dependency pins are retained, with setuptools 82.0.1 added for PyTorch on Python 3.12 and later. Native CUDA/BLAS libraries use the versions required by the upstream wheels; the CUDA linker is pinned to 12.4.127.
+Upgrade the three PyTorch packages together and validate training/export/serving compatibility. Native CUDA/BLAS libraries, SymPy, and setuptools come from the upstream wheel requirements; the CUDA linker is pinned to 12.4.127. Polars remains pinned because partitioned output uses its unstable `PartitionBy` API, and PyArrow retains its historical `<21` compatibility cap pending separate validation.
 
-This upgrade was checked against `inference-service`'s Python 3.13 / PyTorch 2.5.1 CPU stack using newly exported BST and two-tower models, real existing artifacts, and author maps. Supported service predictions were identical. Recheck this boundary when changing PyTorch or model operations; the service's existing lack of post-liker inputs still applies.
+Other direct dependencies use version ranges or wildcards. The lockfiles still record exact versions and hashes for all resolved dependencies, including transitive packages. Changing a Pipfile constraint does not change installed packages until the lockfile is regenerated and synced. Review dependency changes in both lockfiles and validate affected data, training, and integration paths before using them for scheduled training.
+
+The Python 3.13 / PyTorch 2.6.0 upgrade was checked against `inference-service`'s Python 3.13 / PyTorch 2.5.1 CPU stack using newly exported BST and two-tower models, real existing artifacts, and author maps. Supported service predictions were identical. Recheck this boundary when changing PyTorch or model operations; the service's existing lack of post-liker inputs still applies.
 
 If dependencies change, update both `Pipfile` and `Pipfile.cpu`, then regenerate and commit both lockfiles:
 
