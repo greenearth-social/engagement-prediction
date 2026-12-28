@@ -30,11 +30,11 @@ Run Pipenv itself with Python 3.13, as in the installation command above, so dep
 
 To upgrade an existing Python 3.11 Pipenv environment, stop any worker using it, run `pipenv --rm` and `pipenv --python 3.13.11`, then run `pipenv sync --dev`. Syncing packages alone does not replace the environment's Python interpreter.
 
-`Pipfile.lock` is the Linux GPU environment, with PyTorch 2.6.0, torchvision 0.21.0, and torchaudio 2.6.0 from the CUDA 12.4 wheel index. The CUDA runtime libraries come with the Python dependencies; the host still needs a compatible NVIDIA driver. `Pipfile.cpu.lock` uses the corresponding CPU wheels for CPU execution, including CI. Provision the CPU variant in a separate checkout/environment with `PIPENV_PIPFILE=Pipfile.cpu pipenv sync --dev`.
+`Pipfile.lock` is the Linux GPU environment, with PyTorch 2.6.0 from the CUDA 12.4 wheel index. The CUDA runtime libraries come with the Python dependencies; the host still needs a compatible NVIDIA driver. `Pipfile.cpu.lock` uses the corresponding CPU wheel for CPU execution, including CI. Provision the CPU variant in a separate checkout/environment with `PIPENV_PIPFILE=Pipfile.cpu pipenv sync --dev`.
 
 Switching `PIPENV_PIPFILE` alone does not isolate or replace an existing `.venv`; recreate the environment when switching between CPU and GPU variants.
 
-Upgrade the three PyTorch packages together and validate training/export/serving compatibility. Native CUDA/BLAS libraries, SymPy, and setuptools come from the upstream wheel requirements; the CUDA linker is pinned to 12.4.127. Polars remains pinned because partitioned output uses its unstable `PartitionBy` API, and PyArrow retains its historical `<21` compatibility cap pending separate validation.
+Upgrade PyTorch in both environments together and validate training/export/serving compatibility. Native CUDA/BLAS libraries, SymPy, and setuptools come from the upstream wheel requirements; the CUDA linker is pinned to 12.4.127. Polars remains pinned because partitioned output uses its unstable `PartitionBy` API, and PyArrow retains its historical `<21` compatibility cap pending separate validation.
 
 Other direct dependencies use version ranges or wildcards. The lockfiles still record exact versions and hashes for all resolved dependencies, including transitive packages. Changing a Pipfile constraint does not change installed packages until the lockfile is regenerated and synced. Review dependency changes in both lockfiles and validate affected data, training, and integration paths before using them for scheduled training.
 
@@ -53,6 +53,8 @@ pipenv run python ops/check_env_sync.py
 The sync check compares both manifests and the resolved versions in both lockfiles, including transitive and development dependencies. Only the expected PyTorch wheel variants and GPU-only CUDA/Triton packages may differ.
 
 Use `pipenv sync --dev` to install the committed versions without regenerating the lockfile. Commands below use `pipenv run` to select this repository's environment.
+
+`pipenv sync` does not uninstall removed dependencies. To apply removals to an existing environment, stop processes using it, run `pipenv sync --dev`, then `pipenv clean`, using the same `PIPENV_PIPFILE` for both commands. The scheduled training service only syncs; clean its environment separately during maintenance.
 
 ClearML is the implemented experiment tracker. To use it, run `pipenv run clearml-init`. For local or test runs without ClearML, pass `--experiment-tracker none`.
 
